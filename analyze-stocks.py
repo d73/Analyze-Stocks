@@ -20,7 +20,7 @@ Per-ticker fields pulled via yfinance:
     - Current price, 52W low/high, % from each, range position (0-100)
   Momentum:
     - RSI (7), RSI (14)
-    - MACD (12/26/9) with histogram and crossover signal
+    - MACD (12/26/9) with histogram, current state (bullish/bearish), and crossover event
   Moving averages:
     - Price vs 50D SMA (% above/below + direction)
     - Price vs 200D SMA (% above/below + direction)
@@ -104,8 +104,9 @@ def compute_rsi(close: pd.Series, period: int = 14) -> float | None:
     if len(close) < period + 1:
         return None
     delta = close.diff()
-    gain = delta.clip(lower=0).ewm(span=period, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(span=period, adjust=False).mean()
+    # Wilder's smoothing (alpha = 1/period), matching standard RSI (TradingView, etc.)
+    gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
     rs = gain / loss.replace(0, np.nan)
     rsi = 100 - (100 / (1 + rs))
     return round(float(rsi.iloc[-1]), 2)
@@ -118,19 +119,23 @@ def compute_macd(close: pd.Series) -> dict:
     signal = macd.ewm(span=9, adjust=False).mean()
     histogram = macd - signal
 
-    # Crossover: did MACD cross signal line in last 3 bars?
+    # macd_state: current sign of the histogram (MACD above/below signal line right now)
+    state = "bullish" if histogram.iloc[-1] > 0 else "bearish"
+
+    # macd_crossover: only set when MACD actually crossed the signal line in the last 3 bars
     h = histogram.iloc[-3:]
     if h.iloc[-1] > 0 and h.iloc[0] <= 0:
         crossover = "bullish"
     elif h.iloc[-1] < 0 and h.iloc[0] >= 0:
         crossover = "bearish"
     else:
-        crossover = "bullish" if histogram.iloc[-1] > 0 else "bearish"
+        crossover = None
 
     return {
         "macd": round(float(macd.iloc[-1]), 4),
         "macd_signal_line": round(float(signal.iloc[-1]), 4),
         "macd_histogram": round(float(histogram.iloc[-1]), 4),
+        "macd_state": state,
         "macd_crossover": crossover,
     }
 
@@ -146,8 +151,9 @@ def compute_atr(df: pd.DataFrame) -> dict:
         (low - prev_close).abs(),
     ], axis=1).max(axis=1)
     price = float(close.iloc[-1])
-    atr14 = round(float(tr.ewm(span=14, adjust=False).mean().iloc[-1]), 4)
-    atr7  = round(float(tr.ewm(span=7,  adjust=False).mean().iloc[-1]), 4)
+    # Wilder's smoothing (alpha = 1/period), matching standard ATR
+    atr14 = round(float(tr.ewm(alpha=1 / 14, adjust=False).mean().iloc[-1]), 4)
+    atr7  = round(float(tr.ewm(alpha=1 / 7,  adjust=False).mean().iloc[-1]), 4)
     return {
         "atr_14":         atr14,
         "atr_14_percent": round(atr14 / price * 100, 4) if price else None,
@@ -203,7 +209,7 @@ def compute_volume_ratio(df: pd.DataFrame, avg_window: int = 20) -> dict:
     is_today = (last_bar_date == today)
     ref_idx = -2 if is_today else -1
     raw_latest = vol.iloc[ref_idx]
-    raw_avg = vol.iloc[-(avg_window + (1 if is_today else 0)):ref_idx].mean()
+    raw_avg = vol.iloc[-(avg_window + 1 + (1 if is_today else 0)):ref_idx].mean()
     latest_vol = float(raw_latest) if pd.notna(raw_latest) else None
     avg_vol = float(raw_avg) if pd.notna(raw_avg) else None
     ratio = round(latest_vol / avg_vol, 2) if (latest_vol is not None and avg_vol) else None
@@ -570,7 +576,7 @@ def fetch_ticker_data(tickers: list[str], spy_data: pd.DataFrame) -> list[dict]:
 
             # MACD (daily)
             record.update(compute_macd(close))
-            if record.get("macd_crossover") == "bearish":
+            if record.get("macd_state") == "bearish":
                 fail_reasons.append("MACD bearish")
                 pass_fail = "FAIL"
 
